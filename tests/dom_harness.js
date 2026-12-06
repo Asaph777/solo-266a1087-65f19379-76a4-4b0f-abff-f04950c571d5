@@ -51,6 +51,7 @@ eval(script);
 // 初始默认值与按钮绑定检查
 const required = ["capacity","send_rate","drain_rate","delay","arrivals",
   "btn-search","btn-trial","btn-example-ok","btn-example-fail","btn-example-r0",
+  "btn-example-reported",
   "result-panel","replay-panel","result-banner","result-body","replay-body","trial-body","errors"];
 for (const id of required) assert.ok(elements[id], `缺少元素 ${id}`);
 assert.strictEqual(elements.capacity.value, "8");
@@ -112,6 +113,51 @@ global.__mockResp = {
   assert.ok(elements["result-body"].innerHTML.includes("累计丢帧"));
   console.log("✓ 无解响应：失败横幅、原因文案、丢帧红行回放渲染正确");
 
+  // 模拟题述误报场景的真实修复响应：C=9 下唯一可行 H=2，最大可行 L=1，最小容量 9
+  elements.capacity.value = "9";
+  elements.send_rate.value = "7";
+  elements.drain_rate.value = "1";
+  elements.delay.value = "2";
+  elements.arrivals.value = "3,1,0,3,11";
+  global.__mockResp = {
+    ok: true, feasible: true, L: 1, H: 2,
+    feasible_H: [2],
+    feasible_pairs: [{H: 2, L: 1}],
+    min_capacity_needed: 9, min_capacity_exact: true,
+    trace_classes: 6, trace_shared: 39,
+    result: {
+      feasible: true, dropped: 0, peak_queue: 9, pause_events: 3,
+      last_dequeue_tick: 20, horizon: 21, overflow_tick: null, reason: null,
+      params: { C:9,S:7,R:1,D:2,L:1,H:2 },
+      replay: [
+        {tick:3,sig_in:"",up_paused:false,new_in:0,up_backlog_before:0,up_offered:0,up_sent:0,
+         up_backlog_after:0,in_flight_after:1,link_in:3,q_before_in:0,dropped:0,q_after_in:3,
+         deq:1,q_after_deq:2,emit:"PAUSE",emit_due:5},
+        {tick:5,sig_in:"PAUSE",up_paused:true,new_in:11,up_backlog_before:0,up_offered:11,up_sent:0,
+         up_backlog_after:11,in_flight_after:3,link_in:0,q_before_in:2,dropped:0,q_after_in:2,
+         deq:1,q_after_deq:1,emit:"RESUME",emit_due:7},
+        {tick:12,sig_in:"",up_paused:true,new_in:0,up_backlog_before:0,up_offered:0,up_sent:0,
+         up_backlog_after:0,in_flight_after:4,link_in:4,q_before_in:5,dropped:0,q_after_in:9,
+         deq:1,q_after_deq:8,emit:"",emit_due:null},
+      ],
+    },
+  };
+  await elements["btn-search"].listeners.click();
+  assert.strictEqual(lastFetch.body.capacity, "9");
+  assert.strictEqual(lastFetch.body.arrivals, "3,1,0,3,11");
+  assert.ok(elements["result-banner"].innerHTML.includes("推荐 (L, H) = (1, 2)"));
+  assert.ok(elements["result-banner"].innerHTML.includes("最小容量为 <b>9</b> 帧"));
+  assert.ok(elements["result-body"].innerHTML.includes('class="chip" data-H="2" data-L="1"'));
+  assert.ok(elements["result-body"].innerHTML.includes("H=2"));
+  assert.ok(elements["replay-body"].innerHTML.includes("<table>"));
+  assert.ok(elements["replay-body"].innerHTML.includes("<b>12</b>"));
+  assert.ok(elements["replay-body"].innerHTML.includes('tag pause">PAUSE'));
+  assert.strictEqual(elements.trial_L.value, "1");
+  assert.strictEqual(elements.trial_H.value, "2");
+  // 芯片事件委托处理器在无真实 DOM 的桩上也不应抛错
+  elements["result-body"].listeners.click({ target: { closest: () => null } });
+  console.log("✓ 题述 C=9 误报场景：推荐 (L=1,H=2)、可行 H 芯片、容量提示 9 帧与回放渲染正确");
+
   // 模拟 400 校验错误
   global.fetch = async () => ({ status:400, async json(){ return {ok:false, errors:["参数 delay 必须在 [1, 100000] 之间"]}; }});
   await elements["btn-search"].listeners.click();
@@ -120,12 +166,19 @@ global.__mockResp = {
   console.log("✓ 400 错误横幅渲染正确");
 
   // 示例按钮填充
+  elements["btn-example-reported"].listeners.click();
+  assert.strictEqual(elements.capacity.value, "9");
+  assert.strictEqual(elements.send_rate.value, "7");
+  assert.strictEqual(elements.drain_rate.value, "1");
+  assert.strictEqual(elements.delay.value, "2");
+  assert.strictEqual(elements.arrivals.value, "3,1,0,3,11");
+  console.log("✓ 题述误报场景示例按钮填充正确");
   elements["btn-example-fail"].listeners.click();
   assert.strictEqual(elements.capacity.value, "5");
   assert.strictEqual(elements.arrivals.value, "10,0,0,0,0,0");
   elements["btn-example-r0"].listeners.click();
   assert.strictEqual(elements.drain_rate.value, "0");
-  console.log("✓ 示例按钮填充正确");
+  console.log("✓ 有解/无解/R=0 示例按钮填充正确");
 
   // 手动试配按钮
   global.fetch = async (url, opts) => {

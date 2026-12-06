@@ -1,8 +1,15 @@
 """仿真核心与 HTTP 接口的单元测试。"""
 
+import time
+
 import pytest
 
-from app.simulator import find_waterlines, simulate
+from app.simulator import (
+    cache_clear,
+    cache_info,
+    find_waterlines,
+    simulate,
+)
 from app.web import app
 
 
@@ -197,3 +204,123 @@ def test_index_page(client):
     resp = client.get("/")
     assert resp.status_code == 200
     assert "PFC" in resp.get_data(as_text=True)
+
+
+# ---------- 题述误报场景：C=9, S=7, R=1, D=2, arrivals=[3,1,0,3,11] ----------
+# 旧搜索固定 L=0 扫 H（且 (0,1) 失败即判无解），漏掉唯一可行组合 (L=1,H=2)。
+
+REPORTED = dict(C=9, S=7, R=1, D=2, arrivals=[3, 1, 0, 3, 11])
+
+
+def test_reported_scenario_manual_pair_is_lossless():
+    # 手动试配所用的 (L=1, H=2) 必须确实无损（沿用原逐拍规则）
+    r = simulate(L=1, H=2, capture=True, **REPORTED)
+    assert r.feasible is True
+    assert r.dropped == 0
+    assert r.peak_queue == 9          # t12 入队后瞬间打满容量
+    assert r.pause_events == 3
+    assert r.last_dequeue_tick == 20
+    assert r.horizon == 21
+
+
+def test_reported_scenario_l0_all_fail_which_was_root_cause():
+    # 根因复现：C=9 下所有 L=0 的 H 都不能无损（旧搜索因此误报无解）
+    for H in range(1, 10):
+        r = simulate(L=0, H=H, capture=False, **REPORTED)
+        assert r.feasible is False, f"L=0,H={H} 意外可行"
+    # 而 (L=1,H=2) 是全空间唯一可行组合
+    pairs = [
+        (L, H)
+        for H in range(1, 10)
+        for L in range(H)
+        if simulate(L=L, H=H, capture=False, **REPORTED).feasible
+    ]
+    assert pairs == [(1, 2)]
+
+
+def test_search_fixes_reported_false_negative_and_recommends_pair():
+    cache_clear()
+    res = find_waterlines(**REPORTED)
+    assert res.feasible is True
+    # 当前容量下所有可配出无损方案的高水线只有 H=2
+    assert res.feasible_H == [2]
+    assert res.feasible_pairs == [{"H": 2, "L": 1}]
+    # 推荐：最小可行 H=2 + 该 H 下最大可行 L=1
+    assert (res.H, res.L) == (2, 1)
+    assert res.best.feasible and res.best.dropped == 0
+    assert res.best.peak_queue == 9
+    assert res.best.pause_events == 3
+    assert res.best.last_dequeue_tick == 20
+    assert len(res.best.replay) == 21
+    # 容量提示：允许重选水线时最小容量就是 9（旧实现误报 10）
+    assert res.min_capacity_needed == 9
+    assert res.min_cap_exact is True
+    assert res.feasible_truncated is False
+
+
+def test_trajectory_fingerprint_marks_identical_traces():
+    # (L=0,H=1) 与 (L=0,H=2) 在题述场景下逐拍收发轨迹完全相同（都在 t14 丢 1 帧）
+    r1 = simulate(L=0, H=1, capture=False, **REPORTED)
+    r2 = simulate(L=0, H=2, capture=False, **REPORTED)
+    assert r1.trace_key and r1.trace_key == r2.trace_key
+    # 不同水线（触发不同信号）指纹应不同
+    r3 = simulate(L=1, H=2, capture=False, **REPORTED)
+    assert r3.trace_key != r1.trace_key
+
+
+def test_search_shares_conclusions_for_equivalent_trajectories():
+    cache_clear()
+    res = find_waterlines(**REPORTED)
+    # 大量高 H/L 组合共享同几条失败轨迹，应有轨迹类与共用计数
+    assert res.trace_classes >= 2
+    assert res.trace_shared >= 1
+    # 第二次搜索命中模块级精确缓存，结论一致且缓存条目保持
+    before = cache_info()[3]
+    res2 = find_waterlines(**REPORTED)
+    assert res2.feasible and (res2.L, res2.H) == (1, 2)
+    assert cache_info()[3] >= before
+
+
+def test_capacity_5000_supported_with_full_h_list_fast():
+    # 5000 帧队列 + 轻量序列：开环坍缩使全部 H=1..5000 可行，搜索应秒回
+    t0 = time.monotonic()
+    res = find_waterlines(C=5000, S=3, R=1, D=2, arrivals=[4, 6, 0, 0, 0, 0])
+    elapsed = time.monotonic() - t0
+    assert res.feasible is True
+    assert res.H == 1 and res.L == 0
+    assert res.feasible_H == list(range(1, 5001))
+    assert res.min_capacity_needed == 7
+    assert elapsed < 10.0
+
+
+def test_api_search_reported_scenario(client):
+    resp = client.post("/api/search", json={
+        "capacity": 9, "send_rate": 7, "drain_rate": 1, "delay": 2,
+        "arrivals": "3,1,0,3,11",
+    })
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["ok"] and data["feasible"] is True
+    assert (data["L"], data["H"]) == (1, 2)
+    assert data["feasible_H"] == [2]
+    assert data["feasible_pairs"] == [{"H": 2, "L": 1}]
+    assert data["min_capacity_needed"] == 9
+    assert data["result"]["peak_queue"] == 9
+    assert data["result"]["pause_events"] == 3
+    assert data["result"]["last_dequeue_tick"] == 20
+    assert len(data["result"]["replay"]) == 21
+
+
+def test_api_search_reported_then_manual_trial_agrees(client):
+    # 网页复测路径：自动搜索推荐的组合与手动试配接口结论一致
+    payload = {
+        "capacity": 9, "send_rate": 7, "drain_rate": 1, "delay": 2,
+        "arrivals": "3,1,0,3,11",
+    }
+    search = client.post("/api/search", json=payload).get_json()
+    trial = client.post("/api/trial", json=dict(
+        payload, low_watermark=search["L"], high_watermark=search["H"]
+    )).get_json()
+    assert trial["ok"] and trial["result"]["feasible"] is True
+    assert trial["result"]["dropped"] == 0
+    assert trial["result"]["peak_queue"] == search["result"]["peak_queue"]

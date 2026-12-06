@@ -41,6 +41,12 @@
   .tag { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; font-weight:600; }
   .tag.pause { background:#fff8c5; color:var(--amber); border:1px solid #d4a72c; }
   .tag.resume { background:#dafbe1; color:var(--green); border:1px solid #2da44e; }
+  .chip { display:inline-block; margin:3px 6px 3px 0; padding:3px 10px; border-radius:14px;
+    border:1px solid var(--bd); background:#f6f8fa; font-size:12px; cursor:pointer; }
+  .chip:hover { border-color:var(--blue); color:var(--blue); }
+  .chip b { color:var(--blue); }
+  .chip .l { color:#57606a; margin-left:4px; }
+  .note { font-size:12px; color:#57606a; margin:6px 0 0; }
   .err { color:var(--red); font-size:13px; }
   .hidden { display:none; }
   code { background:#eff1f3; padding:1px 5px; border-radius:4px; }
@@ -82,6 +88,7 @@
     </div>
     <div class="row">
       <button class="primary" id="btn-search">自动搜索无损水线</button>
+      <button id="btn-example-reported">填入：题述误报场景（C=9, S=7, R=1, D=2, 3,1,0,3,11）</button>
       <button id="btn-example-ok">填入：有解示例</button>
       <button id="btn-example-fail">填入：无解示例（容量不足）</button>
       <button id="btn-example-r0">填入：无解示例（R=0）</button>
@@ -193,6 +200,50 @@ async function postJSON(url, body) {
   return resp.json();
 }
 
+function capacityHintHtml(data, C) {
+  if (data.min_capacity_needed == null) return "";
+  const exact = data.min_capacity_exact !== false;
+  let rel;
+  if (data.min_capacity_needed <= C) {
+    rel = data.min_capacity_needed === C
+      ? `当前容量 ${C} 帧恰好等于该最小容量`
+      : `当前容量 ${C} 帧比最小容量多 ${C - data.min_capacity_needed} 帧余量`;
+  } else {
+    rel = `当前容量只有 ${C} 帧，需扩容到 ${data.min_capacity_needed} 帧`;
+  }
+  return `<div class="note">容量提示（允许重选水线）：整批帧无损出队的最小容量为 `
+    + `<b>${data.min_capacity_needed}</b> 帧${exact ? "" : "（极端规模下为预算内最优估计）"}；${rel}。</div>`;
+}
+
+function feasibleListHtml(data) {
+  let pairs = [];
+  if (Array.isArray(data.feasible_pairs) && data.feasible_pairs.length) {
+    pairs = data.feasible_pairs;
+  } else if (Array.isArray(data.feasible_H)) {
+    pairs = data.feasible_H.map(H => ({H, L: null}));
+  }
+  if (!pairs.length) return "";
+  const chips = pairs.map(p => {
+    const hasL = p.L != null;
+    const attrL = hasL ? ` data-L="${p.L}"` : "";
+    const ltxt = hasL ? `<span class="l">该 H 下最大可行 L=${p.L}</span>` : "";
+    return `<button type="button" class="chip" data-H="${p.H}"${attrL} `
+      + `title="点击把该组合填入手动试配并运行回放"><b>H=${p.H}</b>${ltxt}</button>`;
+  }).join("");
+  return `<div style="margin-top:12px">
+    <div class="hint" style="margin-bottom:4px">当前容量下所有能配出无损方案的高水线（共 ${pairs.length} 个；点击标签可在下方手动试配中回放该组合）：</div>
+    <div id="feasible-list">${chips}</div></div>`;
+}
+
+// 可行 H 标签的事件委托：点击即回填 (L,H) 并运行手动试配（标签渲染在 result-body 内）
+$("result-body").addEventListener("click", (ev) => {
+  const chip = ev.target && ev.target.closest ? ev.target.closest(".chip") : null;
+  if (!chip) return;
+  $("trial_H").value = chip.dataset.H;
+  if (chip.dataset.L != null && chip.dataset.L !== "") $("trial_L").value = chip.dataset.L;
+  $("btn-trial").click();
+});
+
 $("btn-search").addEventListener("click", async () => {
   clearErrors();
   const data = await postJSON("/api/search", collectParams());
@@ -202,21 +253,32 @@ $("btn-search").addEventListener("click", async () => {
   if (data.feasible) {
     const r = data.result;
     $("result-banner").innerHTML = `<div class="banner success">
-      <b>找到无损水线：低水线 L = ${data.L}，高水线 H = ${data.H}</b><br>
-      可行高水线范围（L=0 扫描）：H ∈ {${data.feasible_H.join(", ")}}；
-      理论无损所需最小队列峰值为 ${data.min_capacity_needed} 帧，当前容量 ${r.params.C} 帧。
+      <b>找到无损水线：推荐 (L, H) = (${data.L}, ${data.H})</b><br>
+      推荐取当前容量下<b>最小的可行高水线 H=${data.H}</b>（PAUSE 最早、保护余量最大），
+      并搭配该 H 下<b>最大的可行低水线 L=${data.L}</b>（RESUME 最早、暂停代价最小）。<br>
+      ${capacityHintHtml(data, r.params.C)}
+      ${data.feasible_truncated ? '<div class="note warn">⚠ 可行 H 清单因评估预算未完全扫完，推荐组合仍为已确认的最优选择。</div>' : ""}
+      <div class="hint" style="margin-top:4px">轨迹去重：本次共识别 ${data.trace_classes ?? "—"} 类收发轨迹，轨迹相同的水线组合共用仿真结论 ${data.trace_shared ?? 0} 次。</div>
     </div>`;
-    $("result-body").innerHTML = metricsHtml(r, {L: data.L, H: data.H});
-    $("replay-title").textContent = `逐拍回放（自动搜索结果：L=${data.L}, H=${data.H}）`;
+    $("result-body").innerHTML = metricsHtml(r, {L: data.L, H: data.H}) + feasibleListHtml(data);
+    $("replay-title").textContent = `逐拍回放（自动搜索推荐：L=${data.L}, H=${data.H}）`;
     $("replay-body").innerHTML = replayTable(r.replay);
     $("trial_L").value = data.L; $("trial_H").value = data.H;
   } else {
     const f = data.failure;
+    const c = f.params.C;
+    const r0 = data.r_zero || f.params.R === 0;
+    const stopText = f.overflow_tick
+      ? `首次丢帧发生在第 ${f.overflow_tick} 拍`
+      : `仿真在第 ${f.horizon} 拍提前终止（帧无法排空）`;
     $("result-banner").innerHTML = `<div class="banner fail">
-      <b>无解：不存在能让这批帧无损出队的水线。</b><br>${escapeHtml(data.reason)}
+      <b>无解：不存在能让这批帧无损出队的水线。</b><br>${escapeHtml(data.reason || "")}
+      ${capacityHintHtml(data, c)}
     </div>`;
     $("result-body").innerHTML = metricsHtml(f, null)
-      + `<p class="err" style="margin-top:10px">失败回放（最保守水线 L=${f.params.L}, H=${f.params.H}，首次丢帧发生在第 ${f.overflow_tick} 拍）：</p>`;
+      + (f.reason ? `<p class="err" style="margin-top:10px">失败诊断：${escapeHtml(f.reason)}</p>` : "")
+      + (r0 ? `<div class="banner info" style="margin-top:10px"><b>R=0 无法排空：</b>每拍出队上限为 0，队列只进不出；PFC 只能把后续帧挡在上游，已入队的帧永远不能出队，任何水线都无法让整批帧无损出队。</div>` : "")
+      + `<p class="err" style="margin-top:10px">失败回放（最保守水线 L=${f.params.L}, H=${f.params.H}；${stopText}）：</p>`;
     $("replay-title").textContent = "失败逐拍回放";
     $("replay-body").innerHTML = replayTable(f.replay);
   }
@@ -240,6 +302,8 @@ $("btn-trial").addEventListener("click", async () => {
 function fillExample(vals) {
   for (const [k, v] of Object.entries(vals)) $(k).value = v;
 }
+$("btn-example-reported").addEventListener("click", () => fillExample(
+  {capacity:9, send_rate:7, drain_rate:1, delay:2, arrivals:"3,1,0,3,11"}));
 $("btn-example-ok").addEventListener("click", () => fillExample(
   {capacity:8, send_rate:3, drain_rate:1, delay:2, arrivals:"4,6,0,0,0,0"}));
 $("btn-example-fail").addEventListener("click", () => fillExample(

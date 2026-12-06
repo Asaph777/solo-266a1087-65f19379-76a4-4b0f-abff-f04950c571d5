@@ -98,14 +98,24 @@ def api_search():
             "L": res.L,
             "H": res.H,
             "feasible_H": res.feasible_H,
+            "feasible_pairs": res.feasible_pairs,
             "min_capacity_needed": res.min_capacity_needed,
+            "min_capacity_exact": res.min_cap_exact,
+            "feasible_truncated": res.feasible_truncated,
+            "trace_classes": res.trace_classes,
+            "trace_shared": res.trace_shared,
             "result": _sim_payload(res.best),
         })
     return jsonify({
         "ok": True,
         "feasible": False,
         "reason": res.reason,
+        "r_zero": p["R"] == 0,
         "min_capacity_needed": res.min_capacity_needed,
+        "min_capacity_exact": res.min_cap_exact,
+        "feasible_truncated": res.feasible_truncated,
+        "trace_classes": res.trace_classes,
+        "trace_shared": res.trace_shared,
         "failure": _sim_payload(res.failure),
     })
 
